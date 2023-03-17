@@ -1,5 +1,21 @@
-dist
-node_modules
-.vscode
-yarn-error.log
+# See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
+
+# dependencies
+/node_modules
+
+# testing
+/coverage
+
+# production
+/dist
+
+# misc
 .DS_Store
+
+# debug
+yarn-debug.log*
+yarn-error.log*
+
+# VS Code
+*.code-workspace
+.vscode
