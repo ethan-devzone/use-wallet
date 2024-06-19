@@ -25,18 +25,20 @@ const mockPeraWallet = {
   signData: vi.fn()
 }
 
-vi.mock('@perawallet/connect-beta', () => {
+vi.mock('@perawallet/connect', async (importOriginal) => {
+  const module = await importOriginal<typeof import('@perawallet/connect')>()
   return {
-    PeraWalletConnect: vi.fn(() => mockPeraWallet)
+    ...module,
+    default: {
+      ...module,
+      PeraWalletConnect: vi.fn(() => mockPeraWallet)
+    }
   }
 })
 
 function createWalletWithStore(store: Store<State>): PeraWallet {
   return new PeraWallet({
     id: WalletId.PERA,
-    options: {
-      projectId: 'mockProjectId'
-    },
     metadata: {},
     getAlgodClient: () => ({}) as any,
     store,
