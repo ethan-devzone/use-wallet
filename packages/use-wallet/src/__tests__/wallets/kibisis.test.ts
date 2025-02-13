@@ -1,8 +1,7 @@
-// eslint-disable-next-line @typescript-eslint/ban-ts-comment
-// @ts-nocheck
 import {
   ARC0027MethodCanceledError,
   ARC0027MethodEnum,
+  IARC0001Transaction,
   IDisableResult,
   IEnableResult,
   ISignTransactionsResult
@@ -11,11 +10,18 @@ import { Store } from '@tanstack/store'
 import algosdk from 'algosdk'
 import { logger } from 'src/logger'
 import { StorageAdapter } from 'src/storage'
-import { defaultState, LOCAL_STORAGE_KEY, State } from 'src/store'
+import { DEFAULT_STATE, LOCAL_STORAGE_KEY, State } from 'src/store'
 import { WalletId } from 'src/wallets'
 import { KibisisWallet, KIBISIS_AVM_WEB_PROVIDER_ID } from 'src/wallets/kibisis'
 import { base64ToByteArray, byteArrayToBase64 } from 'src/utils'
-import type { Mock } from 'vitest'
+import type { Mock, MockInstance } from 'vitest'
+
+// Test utility type to expose protected members
+type TestableKibisisWallet = KibisisWallet & {
+  _signTransactions: (txns: IARC0001Transaction[]) => Promise<ISignTransactionsResult>
+  _enable: () => Promise<IEnableResult>
+  _disable: () => Promise<IDisableResult>
+}
 
 // Mock logger
 vi.mock('src/logger', () => ({
@@ -64,14 +70,17 @@ function createWalletWithStore(store: Store<State>): KibisisWallet {
   })
 }
 
-function mockSignTransactionsResponseOnce(stxns: (string | null)[]): void {
-  vi.spyOn(KibisisWallet.prototype, '_signTransactions')
+function mockSignTransactionsResponseOnce(
+  stxns: (string | null)[]
+): MockInstance<(txns: IARC0001Transaction[]) => Promise<ISignTransactionsResult>> {
+  return vi
+    .spyOn(KibisisWallet.prototype as TestableKibisisWallet, '_signTransactions')
     .mockReset()
     .mockImplementationOnce(() =>
       Promise.resolve({
         providerId: KIBISIS_AVM_WEB_PROVIDER_ID,
         stxns
-      } as ISignTransactionsResult)
+      })
     )
 }
 
@@ -119,16 +128,16 @@ describe('KibisisWallet', () => {
     }
     vi.mocked(logger.createScopedLogger).mockReturnValue(mockLogger)
 
-    vi.spyOn(KibisisWallet.prototype, '_disable')
+    vi.spyOn(KibisisWallet.prototype as TestableKibisisWallet, '_disable')
       .mockReset()
       .mockImplementation(() =>
         Promise.resolve({
           genesisHash: TESTNET_GENESIS_HASH,
           genesisId: TESTNET_GENESIS_ID,
           providerId: KIBISIS_AVM_WEB_PROVIDER_ID
-        } as IDisableResult)
+        })
       )
-    vi.spyOn(KibisisWallet.prototype, '_enable')
+    vi.spyOn(KibisisWallet.prototype as TestableKibisisWallet, '_enable')
       .mockReset()
       .mockImplementation(() =>
         Promise.resolve({
@@ -136,10 +145,10 @@ describe('KibisisWallet', () => {
           genesisHash: TESTNET_GENESIS_HASH,
           genesisId: TESTNET_GENESIS_ID,
           providerId: KIBISIS_AVM_WEB_PROVIDER_ID
-        } as IEnableResult)
+        })
       )
 
-    store = new Store<State>(defaultState)
+    store = new Store<State>(DEFAULT_STATE)
     wallet = createWalletWithStore(store)
   })
 
@@ -173,7 +182,7 @@ describe('KibisisWallet', () => {
       })
 
       // Mock error response
-      vi.spyOn(KibisisWallet.prototype, '_enable')
+      vi.spyOn(KibisisWallet.prototype as TestableKibisisWallet, '_enable')
         .mockReset()
         .mockImplementationOnce(() => Promise.reject(error))
 
@@ -185,7 +194,7 @@ describe('KibisisWallet', () => {
 
       // Error message logged
       expect(mockLogger.error).toHaveBeenCalledWith(
-        `Error connecting:`,
+        `Error connecting: `,
         `${error.message} (code: ${error.code})`
       )
 
@@ -219,7 +228,7 @@ describe('KibisisWallet', () => {
 
     it(`should call the client's _enable method if Kibisis wallet data is found in the store`, async () => {
       store = new Store<State>({
-        ...defaultState,
+        ...DEFAULT_STATE,
         wallets: {
           [WalletId.KIBISIS]: {
             accounts: [account1],
@@ -237,7 +246,7 @@ describe('KibisisWallet', () => {
 
     it(`should not call the client's _enable method if Kibisis wallet data is not found in the store`, async () => {
       // No wallets in store
-      store = new Store<State>(defaultState)
+      store = new Store<State>(DEFAULT_STATE)
       wallet = createWalletWithStore(store)
 
       await wallet.resumeSession()
@@ -249,7 +258,7 @@ describe('KibisisWallet', () => {
     it('should update the store if accounts returned by the client do not match', async () => {
       // Store contains 'account1' and 'account2', with 'account1' as active
       store = new Store<State>({
-        ...defaultState,
+        ...DEFAULT_STATE,
         wallets: {
           [WalletId.KIBISIS]: {
             accounts: [account1, account2],
@@ -260,7 +269,7 @@ describe('KibisisWallet', () => {
       wallet = createWalletWithStore(store)
 
       // Client only returns 'account2' on reconnect, 'account1' is missing
-      vi.spyOn(KibisisWallet.prototype, '_enable')
+      vi.spyOn(KibisisWallet.prototype as TestableKibisisWallet, '_enable')
         .mockReset()
         .mockImplementation(() =>
           Promise.resolve({
@@ -284,33 +293,38 @@ describe('KibisisWallet', () => {
   })
 
   describe('signing transactions', () => {
-    const txnParams = {
-      from: ACCOUNT_1,
-      to: ACCOUNT_2,
-      fee: 10,
-      firstRound: 51,
-      lastRound: 61,
-      genesisHash: TESTNET_GENESIS_HASH,
-      genesisID: 'testnet-v1.0'
+    const makePayTxn = ({ amount = 1000, sender = ACCOUNT_1, receiver = ACCOUNT_2 }) => {
+      return new algosdk.Transaction({
+        type: algosdk.TransactionType.pay,
+        sender,
+        suggestedParams: {
+          fee: 0,
+          firstValid: 51,
+          lastValid: 61,
+          minFee: 1000,
+          genesisID: 'mainnet-v1.0'
+        },
+        paymentParams: { receiver, amount }
+      })
     }
 
     // Transactions used in tests
-    const txn1 = new algosdk.Transaction({ ...txnParams, amount: 1000 })
-    const txn2 = new algosdk.Transaction({ ...txnParams, amount: 2000 })
-    const txn3 = new algosdk.Transaction({ ...txnParams, amount: 3000 })
-    const txn4 = new algosdk.Transaction({ ...txnParams, amount: 4000 })
+    const txn1 = makePayTxn({ amount: 1000 })
+    const txn2 = makePayTxn({ amount: 2000 })
+    const txn3 = makePayTxn({ amount: 3000 })
+    const txn4 = makePayTxn({ amount: 4000 })
 
     // Mock signed transactions (base64 strings) returned by Kibisis
     const mockSignedTxns = [byteArrayToBase64(txn1.toByte())]
 
     beforeEach(async () => {
-      vi.spyOn(KibisisWallet.prototype, '_signTransactions')
+      vi.spyOn(KibisisWallet.prototype as TestableKibisisWallet, '_signTransactions')
         .mockReset()
         .mockImplementation(() =>
           Promise.resolve({
             providerId: KIBISIS_AVM_WEB_PROVIDER_ID,
             stxns: mockSignedTxns
-          } as ISignTransactionsResult)
+          })
         )
 
       await wallet.connect()
@@ -334,7 +348,7 @@ describe('KibisisWallet', () => {
         })
 
         // Mock signTxns error response
-        vi.spyOn(KibisisWallet.prototype, '_signTransactions')
+        vi.spyOn(KibisisWallet.prototype as TestableKibisisWallet, '_signTransactions')
           .mockReset()
           .mockImplementationOnce(() => Promise.reject(error))
 
@@ -439,23 +453,12 @@ describe('KibisisWallet', () => {
       })
 
       it('should only send transactions with connected signers for signature', async () => {
-        const canSignTxn1 = new algosdk.Transaction({
-          ...txnParams,
-          from: ACCOUNT_1,
-          amount: 1000
-        })
+        // Not connected account
+        const notConnectedAcct = 'EW64GC6F24M7NDSC5R3ES4YUVE3ZXXNMARJHDCCCLIHZU6TBEOC7XRSBG4'
 
-        const cannotSignTxn2 = new algosdk.Transaction({
-          ...txnParams,
-          from: 'EW64GC6F24M7NDSC5R3ES4YUVE3ZXXNMARJHDCCCLIHZU6TBEOC7XRSBG4', // EW64GC is not connected
-          amount: 2000
-        })
-
-        const canSignTxn3 = new algosdk.Transaction({
-          ...txnParams,
-          from: ACCOUNT_2,
-          amount: 3000
-        })
+        const canSignTxn1 = makePayTxn({ sender: ACCOUNT_1, amount: 1000 })
+        const cannotSignTxn2 = makePayTxn({ sender: notConnectedAcct, amount: 2000 })
+        const canSignTxn3 = makePayTxn({ sender: ACCOUNT_2, amount: 3000 })
 
         // Signer for gtxn2 is not a connected account
         const [gtxn1, gtxn2, gtxn3] = algosdk.assignGroupID([
